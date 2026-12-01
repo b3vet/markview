@@ -302,3 +302,37 @@ mark.mv-find.current { background-color: #ff9f0a; color: #000; box-shadow: 0 0 0
   .markdown-body { padding: 0; max-width: none; }
   pre, table, img { break-inside: avoid; }
 }
+
+/* ---------- math (KaTeX) ---------- */
+.math-display {
+  margin: 1.2em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+}
+.math-display .katex-display { margin: 0; }
+.math[data-pending] { font-family: var(--mono); font-size: 0.88em; color: var(--muted); white-space: pre-wrap; }
+.katex .katex-error { color: var(--caution) !important; }
+
+/* ---------- diagrams (Mermaid) ---------- */
+.mermaid-block {
+  margin: 1.4em 0;
+  overflow-x: auto;
+  text-align: center;
+}
+.mermaid-block svg { max-width: 100%; height: auto; }
+.mermaid-block.stale { opacity: 0.55; transition: opacity 0.15s; }
+.mermaid-block[data-pending] > pre { text-align: left; }
+.mermaid-error {
+  margin: 1.4em 0;
+  border: 1px solid var(--caution);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.mermaid-error-title {
+  padding: 0.45em 0.9em;
+  color: var(--caution);
+  font-size: 0.85em;
+  border-bottom: 1px solid var(--rule);
+}
+.mermaid-error pre { margin: 0; border-radius: 0; }

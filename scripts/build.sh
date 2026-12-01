@@ -45,7 +45,8 @@ APPEX="$APP/Contents/PlugIns/MarkViewQL.appex"
 mkdir -p "$APPEX/Contents/MacOS" "$APPEX/Contents/Resources"
 cp "$QL_OBJ/MarkViewQL" "$APPEX/Contents/MacOS/MarkViewQL"
 cp Resources/QuickLook/Info.plist "$APPEX/Contents/Info.plist"
-cp -R Resources/web "$APPEX/Contents/Resources/web"
+# KaTeX and Mermaid are loaded from the app's copy (see PreviewPage.vendorURL).
+rsync -a --exclude 'vendor/katex/' --exclude 'vendor/mermaid.min.js' Resources/web/ "$APPEX/Contents/Resources/web/"
 
 # --- Sign (inside-out) ---
 codesign --force --sign - --timestamp=none \

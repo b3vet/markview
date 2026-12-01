@@ -13,6 +13,22 @@ enum PreviewPage {
         return file
     }()
 
+    /// Folder with the large, lazily loaded libraries (KaTeX, Mermaid). The Quick Look
+    /// extension doesn't carry its own copy; it uses the one in the containing app.
+    static let vendorURL: URL = {
+        let bundle = Bundle.main
+        if bundle.bundleURL.pathExtension == "appex" {
+            let host = bundle.bundleURL
+                .deletingLastPathComponent()  // PlugIns
+                .deletingLastPathComponent()  // Contents
+                .appendingPathComponent("Resources/web/vendor", isDirectory: true)
+            if FileManager.default.fileExists(atPath: host.appendingPathComponent("mermaid.min.js").path) {
+                return host
+            }
+        }
+        return (bundle.resourceURL ?? bundle.bundleURL).appendingPathComponent("web/vendor", isDirectory: true)
+    }()
+
     static let html: String = {
         guard let dir = Bundle.main.resourceURL?.appendingPathComponent("web") else { return "" }
         func read(_ name: String) -> String {
@@ -20,6 +36,7 @@ enum PreviewPage {
         }
         var page = read("preview.html")
         let parts: [(String, String)] = [
+            ("{{VENDOR_URL}}", vendorURL.absoluteString),  // first: only in the shell
             ("{{HLJS_LIGHT}}", read("vendor/hljs-light.css")),
             ("{{HLJS_DARK}}", read("vendor/hljs-dark.css")),
             ("{{PREVIEW_CSS}}", read("preview.css")),

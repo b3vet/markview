@@ -41,7 +41,8 @@ the second exercises search and content width.
 
 - Keep PRs focused: one fix or feature per PR.
 - Match the existing code style; no new dependencies without discussing it first.
-- Make sure `scripts/build.sh` succeeds and check your change with `samples/showcase.md`.
+- Make sure `scripts/build.sh` succeeds and check your change with `samples/showcase.md`
+  (and `samples/math-and-diagrams.md` for math/diagram rendering).
 - If you vendor or update a third-party library, update `THIRD_PARTY_NOTICES.md`.
 
 By submitting a pull request you agree that your contribution is licensed under the

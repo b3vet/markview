@@ -8,7 +8,7 @@ A small, lightweight, native Markdown viewer (and editor) for macOS.
 > I'm sharing it in case it's useful to someone else, as-is. Bug reports are welcome; see
 > [CONTRIBUTING.md](CONTRIBUTING.md) for what to expect.
 
-Swift + SwiftUI, with the system's WebKit for the preview — no Electron, ~3 MB universal binary.
+Swift + SwiftUI, with the system's WebKit for the preview — no Electron, ~9 MB app (universal).
 Each window is one document; saving, versions and tabs come from macOS's own document system.
 
 ## Features
@@ -18,6 +18,11 @@ Each window is one document; saving, versions and tabs come from macOS's own doc
 - **Readable preview** — adjustable line length (default 50em), comfortable line height, light/dark
   theme, code highlighting, tables, task lists (clicking a checkbox in the preview toggles `[ ]` ↔ `[x]`
   in the source), footnotes, GitHub callouts (`> [!NOTE]`), YAML front matter table, relative images
+- **Math** — LaTeX via KaTeX: `$inline$`, `$$display$$` blocks and ```` ```math ```` fences
+  (`$5 and $10` stays plain text)
+- **Diagrams** — ```` ```mermaid ```` fences rendered with Mermaid (flowcharts, sequence, pie, gantt…),
+  following the light/dark theme; syntax errors are shown inline. KaTeX and Mermaid are bundled
+  (works offline) and only loaded when a document actually uses them
 - **Table of contents sidebar** — click to jump; the current section is highlighted while reading
 - **Scroll sync** — in split mode the editor and preview scroll together (both directions)
 - **Live reload** — if the file changes on disk (git, another editor, an AI tool…) and there are no
@@ -83,7 +88,7 @@ Sources/MarkView/
   SystemIntegration.swift    mdv install, default app, Quick Look registration, ⌘F routing
 Sources/Shared/              PreviewPage (shared by the app and Quick Look)
 Sources/MarkViewQL/          Quick Look extension (Contents/PlugIns/MarkViewQL.appex)
-Resources/web/               preview.html/css/js + vendor (markdown-it, highlight.js)
+Resources/web/               preview.html/css/js + vendor (markdown-it, highlight.js, KaTeX, Mermaid)
 Resources/QuickLook/         Extension Info.plist + entitlements
 scripts/                     build.sh, install.sh, package.sh, make-icon.swift
 bin/mdv                      CLI

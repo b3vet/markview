@@ -57,12 +57,262 @@
     return self.renderToken(tokens, idx, options);
   };
 
+  // ---------- lazily loaded vendor scripts (KaTeX, Mermaid) ----------
+  // They're large, so they live as separate files next to the bundle and are only loaded
+  // when a document actually contains math or a diagram.
+  const VENDOR = window.MV_VENDOR || "vendor/";
+  const loaded = {};
+  function loadOnce(key, build) {
+    if (!loaded[key]) {
+      loaded[key] = new Promise((resolve, reject) => {
+        const el = build();
+        el.onload = resolve;
+        el.onerror = () => { delete loaded[key]; reject(new Error(`Couldn't load ${key}`)); };
+        document.head.appendChild(el);
+      });
+    }
+    return loaded[key];
+  }
+  const loadScript = (path) => loadOnce(path, () => {
+    const s = document.createElement("script");
+    s.src = VENDOR + path;
+    return s;
+  });
+  const loadStyle = (path) => loadOnce(path, () => {
+    const l = document.createElement("link");
+    l.rel = "stylesheet";
+    l.href = VENDOR + path;
+    return l;
+  });
+
+  // ---------- math: $inline$, $$display$$ and ```math fences (KaTeX) ----------
+  const mathCache = new Map();
+  function mathHTML(tex, display) {
+    const key = (display ? "D" : "I") + tex;
+    let html = mathCache.get(key);
+    if (html === undefined) {
+      html = window.katex.renderToString(tex, {
+        displayMode: display, throwOnError: false, output: "html", strict: "ignore",
+      });
+      if (mathCache.size > 2000) mathCache.clear();
+      mathCache.set(key, html);
+    }
+    return html;
+  }
+  function mathElement(tag, cls, tex, display, line) {
+    const dl = line != null ? ` data-line="${line}"` : "";
+    if (window.katex) return `<${tag} class="math ${cls}"${dl}>${mathHTML(tex, display)}</${tag}>`;
+    // KaTeX not loaded yet: show the source; render() loads KaTeX and renders again.
+    return `<${tag} class="math ${cls}" data-pending${dl}>${md.utils.escapeHtml(tex)}</${tag}>`;
+  }
+
+  // A `$` can open math unless followed by whitespace, and close it unless preceded by
+  // whitespace or followed by a digit — so "costs $5 and $10" stays plain text.
+  function dollarFlags(src, pos, max) {
+    const prev = pos > 0 ? src.charCodeAt(pos - 1) : -1;
+    const next = pos + 1 < max ? src.charCodeAt(pos + 1) : -1;
+    const isSpace = (c) => c === 0x20 || c === 0x09 || c === 0x0a;
+    return {
+      open: next !== -1 && !isSpace(next),
+      close: !isSpace(prev) && !(next >= 0x30 && next <= 0x39),
+    };
+  }
+
+  function mathInline(state, silent) {
+    const src = state.src;
+    if (src.charCodeAt(state.pos) !== 0x24 /* $ */) return false;
+    if (src.charCodeAt(state.pos + 1) === 0x24) return false; // "$$" is not inline math
+    if (!dollarFlags(src, state.pos, state.posMax).open) return false;
+    const start = state.pos + 1;
+    let end = start;
+    for (;;) {
+      end = src.indexOf("$", end);
+      if (end === -1 || end >= state.posMax) return false;
+      let backslashes = 0;
+      for (let p = end - 1; p >= start && src.charCodeAt(p) === 0x5c; p--) backslashes++;
+      if (backslashes % 2 === 0 && end > start && dollarFlags(src, end, state.posMax).close) break;
+      end += 1;
+    }
+    if (!silent) {
+      const token = state.push("math_inline", "math", 0);
+      token.markup = "$";
+      token.content = src.slice(start, end);
+    }
+    state.pos = end + 1;
+    return true;
+  }
+
+  function mathBlock(state, startLine, endLine, silent) {
+    let pos = state.bMarks[startLine] + state.tShift[startLine];
+    let max = state.eMarks[startLine];
+    if (state.sCount[startLine] - state.blkIndent >= 4) return false;
+    if (!state.src.startsWith("$$", pos)) return false;
+    const first = state.src.slice(pos + 2, max).trim();
+    let line = startLine;
+    let body;
+    if (first.endsWith("$$")) {
+      body = first.slice(0, -2);                       // $$ ... $$ on one line
+    } else {
+      const parts = first ? [first] : [];
+      let closed = false;
+      while (++line < endLine) {
+        pos = state.bMarks[line] + state.tShift[line];
+        max = state.eMarks[line];
+        if (pos < max && state.sCount[line] < state.blkIndent) break;
+        const text = state.src.slice(pos, max).trim();
+        if (text.endsWith("$$")) {
+          if (text.length > 2) parts.push(text.slice(0, -2));
+          closed = true;
+          break;
+        }
+        parts.push(state.src.slice(state.bMarks[line] + Math.min(state.tShift[line], state.tShift[startLine]), max));
+      }
+      if (!closed) return false;                       // unterminated: leave as text
+      body = parts.join("\n");
+    }
+    if (silent) return true;
+    state.line = line + 1;
+    const token = state.push("math_block", "math", 0);
+    token.block = true;
+    token.content = body;
+    token.map = [startLine, state.line];
+    token.markup = "$$";
+    return true;
+  }
+
+  md.inline.ruler.after("escape", "math_inline", mathInline);
+  md.block.ruler.before("fence", "math_block", mathBlock, { alt: ["paragraph", "reference", "blockquote", "list"] });
+  md.renderer.rules.math_inline = (tokens, idx) => mathElement("span", "math-inline", tokens[idx].content, false);
+  md.renderer.rules.math_block = (tokens, idx) =>
+    mathElement("div", "math-display", tokens[idx].content.trim(), true, tokens[idx].attrGet("data-line"));
+
+  // ---------- diagrams: ```mermaid fences ----------
+  const isDark = () => window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const mermaidCache = new Map();  // theme + "\n" + source -> { svg } | { error }
+  let lastDiagrams = [];           // svg shown at each diagram position on the last render
+  let diagramIndex = 0;
+  const mermaidKey = (src) => (isDark() ? "dark" : "default") + "\n" + src;
+
+  function mermaidElement(src, line) {
+    const i = diagramIndex++;
+    const hit = mermaidCache.get(mermaidKey(src));
+    const dl = ` data-line="${line}"`;
+    if (hit && hit.svg) return `<div class="mermaid-block"${dl}>${hit.svg}</div>\n`;
+    if (hit && hit.error) return mermaidError(hit.error, src, dl);
+    // Not rendered yet: keep the previous diagram in this spot (dimmed) to avoid flicker
+    // while typing, or show the source the first time.
+    const pending = ` data-pending data-src="${md.utils.escapeHtml(src)}"`;
+    const prev = lastDiagrams[i];
+    if (prev) return `<div class="mermaid-block stale"${dl}${pending}>${prev}</div>\n`;
+    return `<div class="mermaid-block"${dl}${pending}><pre><code>${md.utils.escapeHtml(src)}</code></pre></div>\n`;
+  }
+  function mermaidError(message, src, dl) {
+    return `<div class="mermaid-error"${dl}><div class="mermaid-error-title">Mermaid: ${md.utils.escapeHtml(message)}</div>` +
+      `<pre><code>${md.utils.escapeHtml(src)}</code></pre></div>\n`;
+  }
+
+  let mermaidTheme = null;
+  let mermaidSeq = 0;
+  let mermaidQueue = Promise.resolve();
+
+  async function renderDiagram(src) {
+    const key = mermaidKey(src);
+    if (mermaidCache.has(key)) return;
+    const theme = isDark() ? "dark" : "default";
+    if (mermaidTheme !== theme) {
+      window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme, suppressErrorRendering: true });
+      mermaidTheme = theme;
+    }
+    const id = `mv-mermaid-${++mermaidSeq}`;
+    try {
+      const { svg } = await window.mermaid.render(id, src);
+      mermaidCache.set(key, { svg });
+    } catch (err) {
+      // Parser errors look like "Parse error on line 4:\n...\n---^\nExpecting 'X', got 'EOF'".
+      const lines = String((err && (err.message || err.str)) || err).split("\n").map((l) => l.trim()).filter(Boolean);
+      const msg = lines.length > 1 && /^Expecting|^Lexical/.test(lines[lines.length - 1])
+        ? `${lines[0].replace(/:$/, "")} — ${lines[lines.length - 1]}` : lines[0] || "Invalid diagram";
+      mermaidCache.set(key, { error: msg });
+    } finally {
+      document.getElementById(id)?.remove();
+      document.getElementById("d" + id)?.remove();
+    }
+    if (mermaidCache.size > 200) mermaidCache.delete(mermaidCache.keys().next().value);
+  }
+
+  function fillDiagrams() {
+    let changed = false;
+    for (const el of content.querySelectorAll(".mermaid-block[data-pending]")) {
+      const src = el.getAttribute("data-src");
+      const hit = mermaidCache.get(mermaidKey(src));
+      if (!hit) continue;
+      const dl = ` data-line="${el.getAttribute("data-line")}"`;
+      el.outerHTML = hit.svg ? `<div class="mermaid-block"${dl}>${hit.svg}</div>` : mermaidError(hit.error, src, dl);
+      changed = true;
+    }
+    if (changed) {
+      rememberDiagrams();
+      afterAsyncContent();
+    }
+  }
+  // Remember the svg shown at each diagram position (a stale or broken diagram keeps the
+  // last good one) so the next render can show it while the new version is rendering.
+  function rememberDiagrams() {
+    const prev = lastDiagrams;
+    lastDiagrams = Array.from(content.querySelectorAll(".mermaid-block, .mermaid-error"), (el, i) => {
+      if (el.classList.contains("mermaid-error")) return prev[i] || null;
+      if (el.hasAttribute("data-pending")) return el.classList.contains("stale") ? el.innerHTML : null;
+      return el.innerHTML;
+    });
+  }
+
+  function processDiagrams() {
+    const pending = content.querySelectorAll(".mermaid-block[data-pending]");
+    if (!pending.length) return;
+    loadScript("mermaid.min.js").then(() => {
+      // Render one at a time, newest content first; skip sources that are gone by then
+      // (e.g. intermediate states while typing).
+      mermaidQueue = mermaidQueue.then(async () => {
+        for (const el of content.querySelectorAll(".mermaid-block[data-pending]")) {
+          if (!el.isConnected) continue;
+          await renderDiagram(el.getAttribute("data-src"));
+          fillDiagrams();
+        }
+      });
+    }, (err) => console.error(err));
+  }
+
+  function processMath() {
+    if (window.katex || !content.querySelector(".math[data-pending]")) return;
+    Promise.all([loadStyle("katex/katex.min.css"), loadScript("katex/katex.min.js")]).then(() => {
+      if (lastSrc !== null) MV.render(lastSrc);
+    }, (err) => console.error(err));
+  }
+
+  // Content changed after render() returned (async math/diagrams): refresh scroll anchors
+  // and find highlights.
+  function afterAsyncContent() {
+    anchors = null;
+    if (finder.query) {
+      const keep = finder.index;
+      markAll(finder.query);
+      finder.index = finder.marks.length ? Math.min(Math.max(keep, 0), finder.marks.length - 1) : -1;
+      paintCurrent(false);
+    }
+  }
+
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    if (lastSrc !== null) MV.render(lastSrc);
+  });
+
   // Fences: keep data-line on <pre>, show the language label.
   md.renderer.rules.fence = (tokens, idx, options) => {
     const t = tokens[idx];
     const info = (t.info || "").trim();
     const lang = info.split(/\s+/)[0];
     const line = t.attrGet("data-line");
+    if (lang.toLowerCase() === "mermaid") return mermaidElement(t.content, line);
+    if (lang.toLowerCase() === "math") return mathElement("div", "math-display", t.content.trim(), true, line) + "\n";
     const highlighted = options.highlight(t.content, lang) || md.utils.escapeHtml(t.content);
     const cls = lang ? ` class="language-${md.utils.escapeHtml(lang)}"` : "";
     const dl = lang ? ` data-lang="${md.utils.escapeHtml(lang)}"` : "";
@@ -304,7 +554,8 @@
     const needle = fold(query);
     const nodes = [];
     const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
-      acceptNode: (n) => (n.parentNode && /^(SCRIPT|STYLE)$/.test(n.parentNode.nodeName)
+      // Skip scripts/styles and SVG text (diagrams): an HTML <mark> can't live inside SVG.
+      acceptNode: (n) => (n.parentNode && (/^(SCRIPT|STYLE)$/.test(n.parentNode.nodeName) || n.parentNode.closest("svg"))
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
     });
     let node;
@@ -354,9 +605,13 @@
       lastSrc = src;
       const fm = extractFrontMatter(src);
       const env = {};
+      diagramIndex = 0;
       let html = fm.html + md.render(fm.body, env);
       if (!src.trim()) html = '<p class="empty">Empty document — switch to the source view (⌘1 / ⌘2) to start writing.</p>';
       content.innerHTML = html;
+      rememberDiagrams();
+      processMath();
+      processDiagrams();
       decorate();
       placeHandles();
       anchors = null;
