@@ -1,0 +1,454 @@
+/* MarkView preview runtime. Talks to Swift via webkit.messageHandlers.mv */
+(function () {
+  "use strict";
+
+  const post = (msg) => {
+    try { window.webkit.messageHandlers.mv.postMessage(msg); } catch (_) {}
+  };
+  const content = document.getElementById("content");
+
+  // ---------- markdown-it setup ----------
+  const md = window.markdownit({
+    html: true,
+    linkify: true,
+    typographer: false,
+    breaks: false,
+    highlight(code, lang) {
+      lang = (lang || "").trim().split(/\s+/)[0].toLowerCase();
+      if (lang && window.hljs && hljs.getLanguage(lang)) {
+        try { return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch (_) {}
+      }
+      return "";
+    },
+  })
+    .use(window.markdownitTaskLists, { enabled: true, label: true, labelAfter: true })
+    .use(window.markdownitFootnote);
+
+  // Tag every block with its source line so the editor and preview can be mapped.
+  md.core.ruler.push("source_lines", (state) => {
+    for (const t of state.tokens) {
+      if (t.map && t.block && t.nesting >= 0 && t.type !== "html_block" && t.type !== "inline") {
+        t.attrSet("data-line", String(t.map[0]));
+      }
+    }
+  });
+
+  // GitHub-style heading ids so in-document #links work.
+  const slugify = (s) =>
+    s.trim().toLowerCase()
+      .replace(/<[^>]+>/g, "")
+      .replace(/[^\p{L}\p{N}\s_-]/gu, "")
+      .replace(/\s/g, "-");
+
+  md.renderer.rules.heading_open = (tokens, idx, options, env, self) => {
+    const inline = tokens[idx + 1];
+    const text = inline && inline.children
+      ? inline.children.filter((c) => c.type === "text" || c.type === "code_inline").map((c) => c.content).join("")
+      : (inline ? inline.content : "");
+    let slug = slugify(text) || "section";
+    env.slugs = env.slugs || {};
+    if (env.slugs[slug] !== undefined) {
+      env.slugs[slug] += 1;
+      slug = `${slug}-${env.slugs[slug]}`;
+    } else {
+      env.slugs[slug] = 0;
+    }
+    tokens[idx].attrSet("id", slug);
+    return self.renderToken(tokens, idx, options);
+  };
+
+  // Fences: keep data-line on <pre>, show the language label.
+  md.renderer.rules.fence = (tokens, idx, options) => {
+    const t = tokens[idx];
+    const info = (t.info || "").trim();
+    const lang = info.split(/\s+/)[0];
+    const line = t.attrGet("data-line");
+    const highlighted = options.highlight(t.content, lang) || md.utils.escapeHtml(t.content);
+    const cls = lang ? ` class="language-${md.utils.escapeHtml(lang)}"` : "";
+    const dl = lang ? ` data-lang="${md.utils.escapeHtml(lang)}"` : "";
+    return `<pre data-line="${line}"${dl}><code${cls}>${highlighted}</code></pre>\n`;
+  };
+
+  // ---------- front matter ----------
+  const escapeHtml = (s) => md.utils.escapeHtml(s);
+
+  function extractFrontMatter(src) {
+    const m = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(src);
+    if (!m) return { body: src, html: "" };
+    const block = m[0];
+    const lineCount = (block.match(/\n/g) || []).length;
+    const yaml = m[1];
+    // Keep line numbers stable for the rest of the document.
+    const body = "\n".repeat(lineCount) + src.slice(block.length);
+    const rows = [];
+    let simple = true;
+    for (const raw of yaml.split(/\r?\n/)) {
+      if (!raw.trim()) continue;
+      const kv = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(raw);
+      if (kv) rows.push([kv[1], kv[2]]);
+      else if (rows.length && /^\s+/.test(raw)) rows[rows.length - 1][1] += "\n" + raw.trim();
+      else { simple = false; break; }
+    }
+    let inner;
+    if (simple && rows.length) {
+      inner = "<table><tbody>" + rows.map(([k, v]) =>
+        `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v.replace(/^["']|["']$/g, "")).replace(/\n/g, "<br>")}</td></tr>`
+      ).join("") + "</tbody></table>";
+    } else {
+      inner = `<pre><code>${escapeHtml(yaml)}</code></pre>`;
+    }
+    return { body, html: `<div class="frontmatter" data-line="0">${inner}</div>` };
+  }
+
+  // ---------- post-processing ----------
+  const CALLOUTS = { NOTE: "Note", TIP: "Tip", IMPORTANT: "Important", WARNING: "Warning", CAUTION: "Caution" };
+
+  function decorate() {
+    // GitHub alerts:  > [!NOTE]
+    for (const bq of content.querySelectorAll("blockquote")) {
+      const p = bq.firstElementChild;
+      if (!p || p.tagName !== "P") continue;
+      const m = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i.exec(p.innerHTML);
+      if (!m) continue;
+      const kind = m[1].toUpperCase();
+      p.innerHTML = p.innerHTML.slice(m[0].length).replace(/^<br>\s*/, "");
+      if (!p.textContent.trim() && !p.querySelector("img")) p.remove();
+      const div = document.createElement("div");
+      div.className = `callout ${kind.toLowerCase()}`;
+      for (const a of bq.attributes) div.setAttribute(a.name, a.value);
+      div.innerHTML = `<div class="callout-title">${CALLOUTS[kind]}</div>` + bq.innerHTML;
+      bq.replaceWith(div);
+    }
+    for (const cb of content.querySelectorAll(".task-list-item-checkbox")) {
+      const li = cb.closest(".task-list-item");
+      if (li) li.classList.toggle("done", cb.checked);
+    }
+  }
+
+  // ---------- line <-> scroll mapping ----------
+  let anchors = null; // [{line, top}] sorted
+  function buildAnchors() {
+    const list = [];
+    const seen = new Set();
+    const sy = window.scrollY;
+    for (const el of content.querySelectorAll("[data-line]")) {
+      const line = parseInt(el.getAttribute("data-line"), 10);
+      if (Number.isNaN(line) || seen.has(line)) continue;
+      seen.add(line);
+      list.push({ line, top: el.getBoundingClientRect().top + sy });
+    }
+    list.sort((a, b) => a.line - b.line);
+    // enforce monotonic tops
+    for (let i = 1; i < list.length; i++) if (list[i].top < list[i - 1].top) list[i].top = list[i - 1].top;
+    anchors = list;
+    return list;
+  }
+  const getAnchors = () => anchors || buildAnchors();
+  const maxScroll = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+
+  function topForLine(line) {
+    const a = getAnchors();
+    if (!a.length) return 0;
+    if (line <= a[0].line) return a[0].line === 0 ? 0 : a[0].top * (line / Math.max(1, a[0].line));
+    let i = a.length - 1;
+    for (let k = 0; k < a.length; k++) { if (a[k].line > line) { i = k - 1; break; } }
+    const cur = a[i], next = a[i + 1];
+    const endTop = next ? next.top : document.documentElement.scrollHeight;
+    const endLine = next ? next.line : cur.line + 1;
+    const frac = Math.min(1, Math.max(0, (line - cur.line) / Math.max(1, endLine - cur.line)));
+    return cur.top + (endTop - cur.top) * frac;
+  }
+
+  function lineForTop(y) {
+    const a = getAnchors();
+    if (!a.length || y <= 0) return 0;
+    let i = 0;
+    while (i + 1 < a.length && a[i + 1].top <= y) i++;
+    const cur = a[i], next = a[i + 1];
+    if (y < cur.top) return cur.line * (y / Math.max(1, cur.top));
+    if (!next) return cur.line;
+    const frac = (y - cur.top) / Math.max(1, next.top - cur.top);
+    return cur.line + (next.line - cur.line) * Math.min(1, Math.max(0, frac));
+  }
+
+  // ---------- user scroll detection ----------
+  let userUntil = 0, pointerDown = false, rafPending = false;
+  const markUser = () => { userUntil = performance.now() + 450; };
+  window.addEventListener("wheel", markUser, { passive: true });
+  window.addEventListener("keydown", markUser);
+  window.addEventListener("mousedown", () => { pointerDown = true; markUser(); });
+  window.addEventListener("mouseup", () => { pointerDown = false; });
+  window.addEventListener("scroll", () => {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      const y = window.scrollY;
+      post({
+        type: "scroll",
+        line: lineForTop(y + 1),
+        atBottom: y >= maxScroll() - 2 && y > 2,
+        user: pointerDown || performance.now() < userUntil,
+      });
+    });
+  }, { passive: true });
+  window.addEventListener("resize", () => { anchors = null; });
+
+
+  // ---------- adjustable content width (drag the text edge) ----------
+  const handles = ["left", "right"].map((side) => {
+    const h = document.createElement("div");
+    h.className = `mv-resize ${side}`;
+    h.title = "Drag to change the text width";
+    h.appendChild(document.createElement("span"));
+    document.body.appendChild(h);
+    return h;
+  });
+  const fontPx = () => parseFloat(getComputedStyle(content).fontSize) || 17;
+  const pads = () => {
+    const cs = getComputedStyle(content);
+    return { l: parseFloat(cs.paddingLeft), r: parseFloat(cs.paddingRight) };
+  };
+  function placeHandles() {
+    const r = content.getBoundingClientRect();
+    const p = pads();
+    handles[0].style.left = Math.max(2, r.left + p.l - 28) + "px";
+    handles[1].style.left = Math.min(window.innerWidth - 14, r.right - p.r + 16) + "px";
+  }
+  function applyWidth(em) {
+    document.documentElement.style.setProperty("--measure", em > 0 ? em + "em" : "none");
+    document.body.classList.toggle("full-width", !(em > 0));
+    placeHandles();
+  }
+  let drag = null;
+  handles.forEach((h, i) => {
+    h.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const r = content.getBoundingClientRect();
+      drag = { side: i === 0 ? -1 : 1, x: e.clientX, width: r.width, line: lineForTop(window.scrollY + 1), em: 0 };
+      document.body.classList.add("resizing");
+    });
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (drag) {
+      const px = Math.min(window.innerWidth, Math.max(fontPx() * 24, drag.width + (e.clientX - drag.x) * 2 * drag.side));
+      const full = px >= window.innerWidth - 6;
+      drag.em = full ? 0 : Math.round((px / fontPx()) * 2) / 2;
+      applyWidth(drag.em);
+      anchors = null;
+      window.scrollTo(0, topForLine(drag.line));
+      return;
+    }
+    const near = handles.some((h) => Math.abs(e.clientX - (h.getBoundingClientRect().left + 6)) < 36);
+    document.body.classList.toggle("near-resize", near);
+  });
+  window.addEventListener("mouseup", () => {
+    if (!drag) return;
+    document.body.classList.remove("resizing");
+    post({ type: "width", em: drag.em });
+    drag = null;
+  });
+  document.addEventListener("mouseleave", () => document.body.classList.remove("near-resize"));
+  window.addEventListener("resize", placeHandles);
+
+  // ---------- clicks ----------
+  document.addEventListener("click", (e) => {
+    const cb = e.target.closest && e.target.closest(".task-list-item-checkbox, .task-list-item > label");
+    if (cb) {
+      e.preventDefault();
+      const li = e.target.closest("[data-line]");
+      if (li) post({ type: "toggleTask", line: parseInt(li.getAttribute("data-line"), 10) });
+      return;
+    }
+    const a = e.target.closest && e.target.closest("a[href]");
+    if (!a) return;
+    const href = a.getAttribute("href");
+    e.preventDefault();
+    if (href.startsWith("#")) {
+      const id = decodeURIComponent(href.slice(1));
+      const el = document.getElementById(id) || document.querySelector(`[name="${CSS.escape(id)}"]`);
+      if (el) { markUser(); el.scrollIntoView({ behavior: "smooth", block: "start" }); }
+      return;
+    }
+    post({ type: "link", href: a.href });
+  });
+
+
+  // ---------- find in preview ----------
+  // Matches are wrapped in <mark class="mv-find"> elements. (The CSS Custom Highlight
+  // API was tried first, but WebKit doesn't repaint removed highlights, leaving stale marks.)
+  const finder = { query: "", marks: [], index: -1 };
+  const fold = (str) => {
+    // Length-preserving case fold (toLowerCase can change length, e.g. "İ").
+    let out = "";
+    for (const ch of str) {
+      const l = ch.toLowerCase();
+      out += l.length === ch.length ? l : ch;
+    }
+    return out;
+  };
+
+  function unmarkAll() {
+    const parents = new Set();
+    for (const m of content.querySelectorAll("mark.mv-find")) {
+      parents.add(m.parentNode);
+      m.replaceWith(...m.childNodes);
+    }
+    for (const p of parents) p.normalize(); // merge the split text nodes back
+    finder.marks = [];
+  }
+
+  function markAll(query) {
+    unmarkAll();
+    if (!query) return;
+    const needle = fold(query);
+    const nodes = [];
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => (n.parentNode && /^(SCRIPT|STYLE)$/.test(n.parentNode.nodeName)
+        ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    });
+    let node;
+    while ((node = walker.nextNode())) nodes.push(node);
+    for (const textNode of nodes) {
+      const hay = fold(textNode.nodeValue);
+      const hits = [];
+      let at = hay.indexOf(needle);
+      while (at !== -1) { hits.push(at); at = hay.indexOf(needle, at + needle.length); }
+      // Wrap from the end so earlier offsets stay valid.
+      for (let i = hits.length - 1; i >= 0; i--) {
+        const middle = textNode.splitText(hits[i]);
+        middle.splitText(needle.length);
+        const mark = document.createElement("mark");
+        mark.className = "mv-find";
+        middle.replaceWith(mark);
+        mark.appendChild(middle);
+      }
+    }
+    finder.marks = Array.from(content.querySelectorAll("mark.mv-find"));
+  }
+
+  function paintCurrent(scroll) {
+    for (const m of content.querySelectorAll("mark.mv-find.current")) m.classList.remove("current");
+    const cur = finder.marks[finder.index];
+    if (!cur) return;
+    cur.classList.add("current");
+    if (scroll) {
+      const rect = cur.getBoundingClientRect();
+      if (rect.top < 60 || rect.bottom > window.innerHeight - 40) {
+        window.scrollTo({ top: window.scrollY + rect.top - window.innerHeight / 3 });
+      }
+    }
+  }
+
+  function firstIndexBelowViewport() {
+    for (let i = 0; i < finder.marks.length; i++) {
+      if (finder.marks[i].getBoundingClientRect().top >= 0) return i;
+    }
+    return 0;
+  }
+
+  // ---------- API for Swift ----------
+  let lastSrc = null;
+  window.MV = {
+    render(src) {
+      lastSrc = src;
+      const fm = extractFrontMatter(src);
+      const env = {};
+      let html = fm.html + md.render(fm.body, env);
+      if (!src.trim()) html = '<p class="empty">Empty document — switch to the source view (⌘1 / ⌘2) to start writing.</p>';
+      content.innerHTML = html;
+      decorate();
+      placeHandles();
+      anchors = null;
+      if (finder.query) {
+        const keep = finder.index;
+        markAll(finder.query);
+        finder.index = finder.marks.length ? Math.min(Math.max(keep, 0), finder.marks.length - 1) : -1;
+        paintCurrent(false);
+      }
+      for (const img of content.querySelectorAll("img")) {
+        if (!img.complete) img.addEventListener("load", () => { anchors = null; }, { once: true });
+      }
+      return true;
+    },
+
+    scrollToLine(line, atBottom) {
+      const y = atBottom ? maxScroll() : topForLine(line);
+      window.scrollTo(0, Math.round(y));
+    },
+
+    revealLine(line) {
+      let best = null, bestDist = Infinity;
+      for (const h of content.querySelectorAll("h1[data-line],h2[data-line],h3[data-line],h4[data-line],h5[data-line],h6[data-line]")) {
+        const d = Math.abs(parseInt(h.getAttribute("data-line"), 10) - line);
+        if (d < bestDist) { bestDist = d; best = h; }
+      }
+      if (!best) { window.scrollTo({ top: topForLine(line), behavior: "smooth" }); return; }
+      const top = best.getBoundingClientRect().top + window.scrollY - 20;
+      userUntil = 0; // programmatic: the editor was already positioned by Swift
+      window.scrollTo({ top, behavior: "smooth" });
+      best.classList.add("flash");
+      setTimeout(() => best.classList.remove("flash"), 650);
+    },
+
+    /** step: 0 = (re)search from viewport, 1 = next, -1 = previous */
+    find(query, step) {
+      if (query !== finder.query || step === 0) {
+        finder.query = query;
+        markAll(query);
+        finder.index = finder.marks.length ? firstIndexBelowViewport() : -1;
+      } else if (finder.marks.length) {
+        const n = finder.marks.length;
+        finder.index = (finder.index + step + n) % n;
+      }
+      paintCurrent(true);
+      return { count: finder.marks.length, index: finder.index };
+    },
+
+    clearFind() {
+      finder.query = "";
+      finder.index = -1;
+      unmarkAll();
+    },
+
+    selectionText() {
+      return String(window.getSelection() || "");
+    },
+
+    setBase(href) {
+      let base = document.querySelector("base");
+      if (!base) { base = document.createElement("base"); document.head.prepend(base); }
+      if (base.href !== href) {
+        base.href = href;
+        // Re-resolve relative URLs already in the DOM.
+        if (lastSrc !== null) MV.render(lastSrc);
+      }
+    },
+
+    setWidth(em) {
+      const line = lineForTop(window.scrollY + 1);
+      applyWidth(em);
+      anchors = null;
+      if (window.scrollY > 0) window.scrollTo(0, topForLine(line));
+    },
+
+    showResizeHint() {
+      const tip = document.createElement("div");
+      tip.className = "mv-hint";
+      tip.textContent = "↔  Drag the edge of the text to make it wider or narrower";
+      document.body.appendChild(tip);
+      document.body.classList.add("hinting");
+      setTimeout(() => { tip.classList.add("gone"); document.body.classList.remove("hinting"); }, 5000);
+      setTimeout(() => tip.remove(), 5800);
+    },
+
+    setStyle(fontSize, serif) {
+      document.documentElement.style.setProperty("--font-size", fontSize + "px");
+      document.body.classList.toggle("serif", !!serif);
+      anchors = null;
+      placeHandles();
+    },
+  };
+
+  post({ type: "ready" });
+})();

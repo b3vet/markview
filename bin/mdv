@@ -1,0 +1,33 @@
+#!/bin/sh
+# mdv — open Markdown files in MarkView.
+#   mdv README.md docs/*.md   open files (missing files are created)
+#   mdv some/dir              open some/dir/README.md
+#   cat notes.md | mdv        preview stdin
+#   mdv                       just launch MarkView
+BUNDLE_ID="dev.berke.markview"
+
+if [ $# -eq 0 ]; then
+  if [ ! -t 0 ]; then
+    tmp="${TMPDIR:-/tmp}/mdv-stdin-$$.md"
+    cat > "$tmp"
+    exec open -b "$BUNDLE_ID" "$tmp"
+  fi
+  exec open -b "$BUNDLE_ID"
+fi
+
+for f in "$@"; do
+  if [ -d "$f" ]; then
+    readme=""
+    for name in README.md readme.md Readme.md index.md; do
+      [ -f "$f/$name" ] && readme="$f/$name" && break
+    done
+    if [ -n "$readme" ]; then
+      open -b "$BUNDLE_ID" "$readme"
+    else
+      echo "mdv: no README.md in $f" >&2
+    fi
+    continue
+  fi
+  [ -e "$f" ] || : > "$f"
+  open -b "$BUNDLE_ID" "$f"
+done
